@@ -81,41 +81,86 @@ func apiKey(provider string) (string, error) {
 	return k, nil
 }
 
+// transcribe runs the providers as a hedged race: the first starts at once;
+// the next starts when the previous one fails, or when nothing has come back
+// after HedgeMs. The first successful answer wins and the rest are cancelled.
 func transcribe(parent context.Context, cfg Config, audio []byte) (string, error) {
 	prompt := cfg.prompt()
-	var errs []string
-	for i, p := range cfg.Providers {
-		t0 := time.Now()
+	ctx, cancelAll := context.WithCancel(parent)
+	defer cancelAll()
+
+	type result struct {
+		i    int
+		text string
+		err  error
+		took time.Duration
+	}
+	results := make(chan result, len(cfg.Providers))
+	start := func(i int) {
+		p := cfg.Providers[i]
 		timeout := time.Duration(p.Timeout) * time.Second
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
-		if parent.Err() != nil {
-			return "", parent.Err()
+		go func() {
+			t0 := time.Now()
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			var text string
+			var err error
+			switch p.Type {
+			case "groq":
+				text, err = groq(pctx, p.Model, cfg.Language, prompt, cfg.NoSpeechProb, audio)
+			case "deepgram":
+				text, err = deepgram(pctx, p.Model, cfg.Language, cfg.Terms, audio)
+			default:
+				err = fmt.Errorf("unknown provider type %q", p.Type)
+			}
+			results <- result{i, text, err, time.Since(t0)}
+		}()
+	}
+
+	var hedge <-chan time.Time
+	next, running := 0, 0
+	launch := func() {
+		if next >= len(cfg.Providers) {
+			hedge = nil
+			return
 		}
-		ctx, cancel := context.WithTimeout(parent, timeout)
-		var text string
-		var err error
-		switch p.Type {
-		case "groq":
-			text, err = groq(ctx, p.Model, cfg.Language, prompt, cfg.NoSpeechProb, audio)
-		case "deepgram":
-			text, err = deepgram(ctx, p.Model, cfg.Language, cfg.Terms, audio)
-		default:
-			err = fmt.Errorf("unknown provider type %q", p.Type)
+		start(next)
+		next++
+		running++
+		if cfg.HedgeMs > 0 && next < len(cfg.Providers) {
+			hedge = time.After(time.Duration(cfg.HedgeMs) * time.Millisecond)
+		} else {
+			hedge = nil
 		}
-		cancel()
-		if parent.Err() != nil {
-			return "", parent.Err() // superseded by a newer recording: don't fall back
-		}
-		if err == nil {
-			logf("%s/%s ok in %v", p.Type, p.Model, time.Since(t0).Round(time.Millisecond))
-			return text, nil
-		}
-		logf("%s/%s failed in %v: %v", p.Type, p.Model, time.Since(t0).Round(time.Millisecond), err)
-		errs = append(errs, err.Error())
-		if i < len(cfg.Providers)-1 {
-			playSound(cfg.FallbackSound, cfg.FallbackVolume) // failing over to the next provider
+	}
+	launch()
+
+	var errs []string
+	for running > 0 {
+		select {
+		case <-hedge:
+			p := cfg.Providers[next]
+			logf("no answer after %dms, also trying %s/%s", cfg.HedgeMs, p.Type, p.Model)
+			launch()
+		case r := <-results:
+			running--
+			p := cfg.Providers[r.i]
+			if parent.Err() != nil {
+				return "", parent.Err() // superseded by a newer recording
+			}
+			if r.err == nil {
+				logf("%s/%s ok in %v", p.Type, p.Model, r.took.Round(time.Millisecond))
+				return r.text, nil
+			}
+			logf("%s/%s failed in %v: %v", p.Type, p.Model, r.took.Round(time.Millisecond), r.err)
+			errs = append(errs, r.err.Error())
+			if next < len(cfg.Providers) {
+				playSound(cfg.FallbackSound, cfg.FallbackVolume) // failing over to the next provider
+				launch()
+			}
 		}
 	}
 	return "", fmt.Errorf("all providers failed: %s", strings.Join(errs, "; "))

@@ -43,7 +43,9 @@ tick_sound: builtin     # quiet tick while waiting for the server: "builtin", a 
 tick_volume: 0.25       # 0..1, relative to the other sounds
 tick_ms: 200
 
-# Tried in order until one succeeds.
+# Tried in order. If one fails, or hasn't answered within hedge_ms, the next one
+# starts too, and the first answer wins (the others are cancelled).
+hedge_ms: 1000          # 0 = only move on when a provider fails
 providers:
   - { type: groq,     model: whisper-large-v3,       timeout_seconds: 5 }
   - { type: groq,     model: whisper-large-v3-turbo, timeout_seconds: 5 }

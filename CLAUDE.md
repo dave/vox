@@ -12,6 +12,7 @@ Minimal macOS push-to-talk dictation in Go, replacing Dave's TypeWhisper fork (~
 - 25s warning sound, 30s auto-stop (transcribes, doesn't discard).
 - When a hold is confirmed, prewarm() HEADs each provider host so DNS/TCP/TLS are pooled before upload (saved ~3s per dictation on a slow travel eSIM).
 - Providers tried in order: Groq whisper-large-v3 → Groq whisper-large-v3-turbo → Deepgram nova-3. large-v3 stays first: in testing it was ~500ms vs ~700ms for turbo, and more accurate.
+- Hedged race: provider N+1 starts when N fails or after hedge_ms=1000 with no answer; first success wins, others cancelled. Fallback sound only on failure, not on a hedge.
 - Every provider error is logged to stderr with timing; each failover to the next provider immediately plays fallback_sound (Purr); if all fail, Basso.
 
 ## Files
